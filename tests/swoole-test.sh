@@ -12,6 +12,10 @@ php -r 'exit(extension_loaded("Zend OPcache") && !extension_loaded("xdebug") ? 0
 # Coroutines need the PostgreSQL and native cURL hooks.
 php --ri swoole | grep -q '^coroutine_pgsql => enabled'
 php --ri swoole | grep -q '^curl-native => enabled'
+# Swoole's PDO drivers keep PHP's driver classes (see patch-swoole.php). Without a
+# PostgreSQL server, PDO's error for the wrong class shows which class pgsql maps to.
+php -r 'exit(PDO::connect("sqlite::memory:") instanceof Pdo\Sqlite ? 0 : 1);'
+php -r 'try { Pdo\Sqlite::connect("pgsql:host=localhost"); } catch (PDOException $e) { exit(str_contains($e->getMessage(), "call Pdo\\Pgsql::connect()") ? 0 : 1); } exit(1);'
 caddy list-modules | grep -qx 'http.handlers.mercure'
 caddy list-modules | grep -qx 'http.encoders.br'
 getcap /usr/local/bin/caddy | grep -q 'cap_net_bind_service=ep'

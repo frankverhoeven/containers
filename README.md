@@ -293,6 +293,16 @@ development. Sampling profilers such as Excimer see all coroutines of a worker.
 
 Swoole is built without io_uring, which Docker's default seccomp profile blocks.
 
+Swoole replaces PHP's pgsql and sqlite PDO drivers with coroutine-aware copies, and
+in doing so drops PHP 8.4's driver classes: `PDO::connect()` returns plain `PDO`
+instead of `Pdo\Pgsql`, so `getNotify()` (Symfony Messenger's PostgreSQL transport)
+and the other `Pdo\Pgsql` methods are missing. The build patches Swoole's PECL
+source (`php/8.5-swoole/patch-swoole.php`, checksum-pinned) to register `Pdo\Pgsql`
+for Swoole's driver again, whose database handle is laid out exactly as PHP's, and
+to keep PHP's own SQLite driver, because `Pdo\Sqlite` needs fields Swoole's copy
+lacks and SQLite's file I/O stays blocking anyway. Check the patch when updating
+`SWOOLE_VERSION`: it fails the build when the code it changes has moved.
+
 CI tests and publishes both Swoole variants for amd64 and arm64 under `latest`,
 `runtime` and version tags.
 

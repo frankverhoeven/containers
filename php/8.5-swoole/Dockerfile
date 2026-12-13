@@ -19,8 +19,10 @@ FROM php:8.5-cli AS toolchain
 WORKDIR /app
 
 ARG SWOOLE_VERSION=6.2.7
+ARG SWOOLE_SHA256=fe9019a07cd72d7c349e1baff841a9956d3531aacb90e6515159dc73788db5d3
 
 COPY --link --from=mlocati/php-extension-installer /usr/bin/install-php-extensions /usr/local/bin/
+COPY --link php/8.5-swoole/patch-swoole.php /usr/local/src/patch-swoole.php
 
 # Generic updates & dependencies
 RUN set -eux \
@@ -36,9 +38,16 @@ RUN set -eux \
         zstd \
         openssh-client \
         unzip \
+    # Swoole's PECL source, patched to keep Pdo\Pgsql and Pdo\Sqlite (see patch-swoole.php).
+    && curl -fsSL -o /tmp/swoole.tgz "https://pecl.php.net/get/swoole-${SWOOLE_VERSION}.tgz" \
+    && echo "${SWOOLE_SHA256}  /tmp/swoole.tgz" | sha256sum -c - \
+    && mkdir /usr/src/swoole \
+    && tar -xzf /tmp/swoole.tgz -C /usr/src/swoole package.xml \
+    && tar -xzf /tmp/swoole.tgz -C /usr/src/swoole --strip-components=1 "swoole-${SWOOLE_VERSION}" \
+    && php /usr/local/src/patch-swoole.php /usr/src/swoole \
     # Docker's default seccomp profile blocks io_uring, and Swoole workers built
     # with it exit at startup there. File I/O uses Swoole's thread pool instead.
-    && IPE_SWOOLE_WITHOUT_IOURING=1 install-php-extensions \
+    && PHP_MODULESOURCECODEPATH_swoole=/usr/src/swoole IPE_SWOOLE_WITHOUT_IOURING=1 install-php-extensions \
         bcmath \
         exif \
         excimer \
@@ -57,6 +66,7 @@ RUN set -eux \
         uuid \
         xsl \
         zip \
+    && rm -rf /usr/src/swoole /tmp/swoole.tgz /usr/local/src/patch-swoole.php \
     && IPE_DONT_ENABLE=1 install-php-extensions xdebug \
     && apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false \
     && apt-get autoremove -y \
@@ -65,7 +75,8 @@ RUN set -eux \
 # Coroutines need these hooks; fail the build rather than ship a server that
 # would block every request on a PostgreSQL query or an HTTP call.
 RUN php -d opcache.preload= --ri swoole | grep -E '^(coroutine_pgsql|curl-native) => enabled' | wc -l | grep -qx 2 \
-    && ! php -d opcache.preload= --ri swoole | grep -q '^io_uring => enabled'
+    && ! php -d opcache.preload= --ri swoole | grep -q '^io_uring => enabled' \
+    && php -d opcache.preload= -r 'exit(PDO::connect("sqlite::memory:") instanceof Pdo\Sqlite ? 0 : 1);'
 
 # Install composer
 COPY --link --from=composer:2 /usr/bin/composer /usr/local/bin/composer
