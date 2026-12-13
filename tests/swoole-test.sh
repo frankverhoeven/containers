@@ -50,7 +50,10 @@ if start-swoole --config /does-not-exist > /tmp/missing-caddy.log 2>&1; then exi
 rm /app/public/index.php
 start-swoole > /tmp/missing-app.log 2>&1 &
 pid=$!
-sleep 2
+for _ in $(seq 1 20); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.5
+done
 if kill -0 "$pid" 2>/dev/null; then
     kill "$pid"
     echo 'Container survived a failed worker startup' >&2

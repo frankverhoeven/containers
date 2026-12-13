@@ -76,6 +76,14 @@ final class FixtureKernel extends Kernel
                 }
 
                 return new Response('ok');
+            case '/content-type':
+                $response = new Response('typed');
+                $response->headers->remove('Content-Type');
+                if ($request->query->has('type')) {
+                    $response->headers->set('Content-Type', $request->query->get('type'));
+                }
+
+                return $response;
             case '/hooks':
                 return new JsonResponse(['flags' => class_exists(\Swoole\Runtime::class) ? \Swoole\Runtime::getHookFlags() : 0]);
             case '/text':
@@ -118,6 +126,7 @@ final class FixtureKernel extends Kernel
             'X-Request-Method' => $request->getMethod(),
             'X-Request-Body' => $request->getContent(),
             'X-Swoole-Leak' => (string) $request->headers->get('X-Swoole-Scheme', 'none'),
+            'X-Runtime-Mode' => var_export($this->container->getParameter('kernel.runtime_mode.web'), true).'/'.var_export($this->container->getParameter('kernel.runtime_mode.worker'), true),
         ]);
         $response->headers->setCookie(Cookie::create('first', '1'));
         $response->headers->setCookie(Cookie::create('second', '2'));

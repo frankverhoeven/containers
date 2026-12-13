@@ -22,6 +22,9 @@ if (!is_file($entrypoint) || !is_file($autoloadRuntime)) {
 }
 
 $_SERVER['APP_RUNTIME'] = $_ENV['APP_RUNTIME'] = SwooleRuntime\Runtime::class;
+// Swoole runs under the CLI SAPI; tell Symfony it serves web requests in a long-lived
+// worker, as FrankenPHP's worker mode does (error pages, profiler logs, dumps).
+$_SERVER['APP_RUNTIME_MODE'] = $_ENV['APP_RUNTIME_MODE'] = $_SERVER['APP_RUNTIME_MODE'] ?? $_ENV['APP_RUNTIME_MODE'] ?? (getenv('APP_RUNTIME_MODE') ?: 'web=1&worker=1');
 // The runtime re-includes SCRIPT_FILENAME to obtain the application factory.
 $_SERVER['SCRIPT_FILENAME'] = $entrypoint;
 $_SERVER['SCRIPT_NAME'] = '/'.basename($entrypoint);

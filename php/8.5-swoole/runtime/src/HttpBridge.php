@@ -88,6 +88,7 @@ final class HttpBridge
         $swoole->status($code, Response::$statusTexts[$code] ?? '');
 
         $head = $request->isMethod('HEAD');
+        $this->applyDefaultContentType($response);
         foreach ($response->headers->allPreserveCaseWithoutCookies() as $name => $values) {
             // Swoole computes the length of bodies it sends; HEAD keeps Symfony's value.
             if (!$head && 0 === strcasecmp($name, 'Content-Length')) {
@@ -116,6 +117,27 @@ final class HttpBridge
             $swoole->write($chunk);
         }
         $swoole->end();
+    }
+
+    /**
+     * Content-Type as PHP's SAPIs send it: default_mimetype when the response sets
+     * none, and default_charset appended to text/* types without a charset.
+     */
+    private function applyDefaultContentType(Response $response): void
+    {
+        $charset = (string) \ini_get('default_charset');
+        $type = $response->headers->get('Content-Type');
+        if (null === $type) {
+            $mimetype = (string) \ini_get('default_mimetype');
+            if ('' !== $mimetype) {
+                $response->headers->set('Content-Type', '' !== $charset && str_starts_with($mimetype, 'text/') ? $mimetype.'; charset='.$charset : $mimetype);
+            }
+
+            return;
+        }
+        if ('' !== $charset && str_starts_with($type, 'text/') && !str_contains($type, 'charset=')) {
+            $response->headers->set('Content-Type', $type.';charset='.$charset);
+        }
     }
 
     private function stream(Response $response, SwooleResponse $swoole): void

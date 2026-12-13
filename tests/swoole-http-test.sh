@@ -162,6 +162,7 @@ assert_header '^X-Scheme: http'
 request -H 'X-Forwarded-For: 203.0.113.123' -H 'X-Forwarded-Proto: https' \
     -H 'X-Swoole-Remote-Addr: 203.0.113.7' -H 'X-Swoole-Scheme: https' "$SERVER_NAME/clean"
 assert_header '^X-Client-Ip: 127.0.0.1'
+assert_header '^X-Runtime-Mode: true/1'
 assert_header '^X-Scheme: http'
 assert_header '^X-Swoole-Leak: none'
 # HEAD keeps headers without a body.
@@ -234,6 +235,15 @@ foreach ($requests as $i => $a) {
     }
 }' "$test_dir"
 
+# Content-Type follows PHP's SAPI defaults (default_mimetype, default_charset for text/*).
+request "$SERVER_NAME/content-type"
+test "$(header content-type)" = "text/html; charset=UTF-8"
+request "$SERVER_NAME/content-type?type=text/css"
+test "$(header content-type)" = "text/css;charset=UTF-8"
+request "$SERVER_NAME/content-type?type=text/plain;%20charset=ISO-8859-1"
+test "$(header content-type)" = "text/plain; charset=ISO-8859-1"
+request "$SERVER_NAME/content-type?type=application/json"
+test "$(header content-type)" = "application/json"
 # Network I/O yields; files, stdio and DNS functions stay blocking (see KernelPoolRunner).
 request "$SERVER_NAME/hooks"
 php -r '
