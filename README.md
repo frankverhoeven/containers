@@ -166,8 +166,8 @@ and [Symfony AssetMapper precompression](https://symfony.com/doc/current/fronten
 
 ### PHP (Swoole)
 
-PHP 8.5 CLI with Swoole 6.2.7 (coroutine hooks for PostgreSQL, native cURL,
-sockets, files and sleep), the same PHP extensions, disabled Xdebug, Composer and
+PHP 8.5 CLI with Swoole 6.2.7 (coroutine hooks for PostgreSQL, Redis, native
+cURL, sockets and sleep), the same PHP extensions, disabled Xdebug, Composer and
 asset compression tools as the FrankenPHP development image. Caddy (with Mercure
 and the Brotli encoder) handles TLS, HTTP/2, HTTP/3, Mercure, static files,
 precompressed Brotli/Zstandard/gzip sidecars and on-the-fly Zstandard/Brotli/gzip
@@ -213,7 +213,10 @@ services:
 #### Coroutines and request isolation
 
 Coroutines are on: a worker process serves several requests at once, switching
-between them while one waits for PostgreSQL, Redis, HTTP or the file system. Every
+between them while one waits for PostgreSQL, Redis, HTTP or another network call.
+Local file I/O stays blocking: libraries hold process-wide state while they read
+files (Symfony's config loaders track the files they load in a static property
+while building caches), and switching there would mix up concurrent requests. Every
 request checks out a whole Symfony kernel from the worker's pool for its entire
 lifetime, `kernel.terminate` included. The pool holds `SWOOLE_KERNELS` clones of the
 application kernel, each booted with its own container, so request-scoped services

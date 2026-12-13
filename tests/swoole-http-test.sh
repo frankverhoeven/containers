@@ -234,6 +234,17 @@ foreach ($requests as $i => $a) {
     }
 }' "$test_dir"
 
+# Local file I/O does not switch coroutines, so state held while reading a file stays private.
+clients=
+for i in 1 2 3 4 5 6 7 8; do
+    curl -sS --max-time 10 -o /dev/null -w '%{http_code}\n' "$SERVER_NAME/static-file" >> "$test_dir/static-file" &
+    clients="$clients $!"
+done
+for client in $clients; do
+    wait "$client"
+done
+test "$(sort -u "$test_dir/static-file")" = 200
+
 echo "✓ Graceful shutdown finishes in-flight requests..."
 curl -fsS --max-time 10 -o "$test_dir/inflight.json" "$SERVER_NAME/sleep?ms=1500" &
 inflight=$!

@@ -23,6 +23,15 @@ use Symfony\Component\Runtime\RunnerInterface;
  */
 final class KernelPoolRunner implements RunnerInterface
 {
+    /**
+     * Network I/O (PostgreSQL, Redis, HTTP, sockets), sleep and processes yield to
+     * other requests. Local file I/O stays blocking: libraries keep process-wide state
+     * while they read files (Symfony's config loaders track the files they are loading
+     * in a static property while building the router and container caches), and a
+     * coroutine switch there would let concurrent requests see each other's state.
+     */
+    private const HOOK_FLAGS = \SWOOLE_HOOK_ALL & ~(\SWOOLE_HOOK_FILE | \SWOOLE_HOOK_STDIO);
+
     private ?KernelPool $pool = null;
     private ?HttpBridge $bridge = null;
 
@@ -43,7 +52,7 @@ final class KernelPoolRunner implements RunnerInterface
         $server->set([
             'worker_num' => $this->config->workers,
             'enable_coroutine' => $this->config->coroutines,
-            'hook_flags' => $this->config->coroutines ? \SWOOLE_HOOK_ALL : 0,
+            'hook_flags' => $this->config->coroutines ? self::HOOK_FLAGS : 0,
             'max_request' => $this->config->maxRequests,
             'max_wait_time' => $this->config->maxWaitTime,
             'reload_async' => true,

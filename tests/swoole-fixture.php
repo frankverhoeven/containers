@@ -59,6 +59,23 @@ final class FixtureKernel extends Kernel
                     'start' => $start,
                     'end' => microtime(true),
                 ]);
+            case '/static-file':
+                // Process-wide state held across a file read, as Symfony's config
+                // loaders do: concurrent requests must never observe it.
+                static $reading = false;
+                if ($reading) {
+                    return new Response('interleaved', 409);
+                }
+                $reading = true;
+                try {
+                    for ($i = 0; $i < 20; ++$i) {
+                        file_get_contents(__DIR__.'/assets/test.css');
+                    }
+                } finally {
+                    $reading = false;
+                }
+
+                return new Response('ok');
             case '/text':
                 return new Response(str_repeat("Compressible text.\n", 200), 200, ['Content-Type' => 'text/plain']);
             case '/stream':
