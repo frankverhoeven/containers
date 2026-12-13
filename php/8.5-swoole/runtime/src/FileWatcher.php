@@ -10,9 +10,10 @@ use Swoole\Process;
 /**
  * Development live reload: restarts the workers when watched files change.
  *
- * Uses inotify when the extension is loaded, and always also compares file
- * modification times, because file events from host bind mounts do not reach
- * every container runtime. A reload is graceful: in-flight requests finish and
+ * Watches with inotify when the extension is loaded and by polling file
+ * modification times and sizes, as SWOOLE_WATCH_MODE selects (both in "auto"):
+ * file events from host bind mounts do not reach every container runtime, so
+ * polling is the fallback. A reload is graceful: in-flight requests finish and
  * new workers boot fresh kernels, so the next request sees the change.
  */
 final class FileWatcher
