@@ -46,9 +46,18 @@ frankenphp-publish: ## Publish tested native images as a multi-architecture runt
 
 SWOOLE_PLATFORM ?= linux/arm64
 SWOOLE_IMAGE ?= containers-swoole:dev
-.PHONY: swoole-build swoole-test
-swoole-build: ## Build PHP $(PHP_VERSION) Swoole image
-	docker build --platform $(SWOOLE_PLATFORM) -t $(SWOOLE_IMAGE) -f php/$(PHP_VERSION)-swoole/Dockerfile .
+SWOOLE_RUNTIME_IMAGE ?= containers-swoole:runtime
+SWOOLE_RUNTIME_TEST_IMAGE ?= containers-swoole:runtime-test
+.PHONY: swoole-build swoole-test swoole-size
+swoole-build: ## Build PHP $(PHP_VERSION) Swoole development, runtime and runtime test images
+	docker build --platform $(SWOOLE_PLATFORM) --target dev -t $(SWOOLE_IMAGE) -f php/$(PHP_VERSION)-swoole/Dockerfile .
+	docker build --platform $(SWOOLE_PLATFORM) --target runtime -t $(SWOOLE_RUNTIME_IMAGE) -f php/$(PHP_VERSION)-swoole/Dockerfile .
+	docker build --platform $(SWOOLE_PLATFORM) --target runtime-test -t $(SWOOLE_RUNTIME_TEST_IMAGE) -f php/$(PHP_VERSION)-swoole/Dockerfile .
 
-swoole-test: ## Verify PHP $(PHP_VERSION) Swoole workers and HTTP serving
+swoole-test: ## Verify PHP $(PHP_VERSION) Swoole coroutine serving in the development and runtime variants
 	docker run --rm --platform $(SWOOLE_PLATFORM) --entrypoint sh -e PHP_VERSION=$(PHP_VERSION) -v $(CURDIR)/tests:/tests:ro $(SWOOLE_IMAGE) /tests/swoole-test.sh
+	docker run --rm --platform $(SWOOLE_PLATFORM) --entrypoint sh -e PHP_VERSION=$(PHP_VERSION) -e IMAGE_VARIANT=runtime -v $(CURDIR)/tests:/tests:ro $(SWOOLE_RUNTIME_TEST_IMAGE) /tests/swoole-test.sh
+
+swoole-size: ## Report Swoole image and uncompressed layer sizes
+	docker image inspect $(SWOOLE_IMAGE) $(SWOOLE_RUNTIME_IMAGE) --format '{{.RepoTags}} {{.Size}} bytes'
+	docker history $(SWOOLE_RUNTIME_IMAGE)

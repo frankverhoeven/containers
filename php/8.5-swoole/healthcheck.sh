@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
-# An HTTP probe exercises a worker as well as checking the Caddy admin endpoint.
-# Accept application errors/redirects: apps need not define a dedicated route.
-curl -fsS --max-time 3 http://127.0.0.1:2019/metrics >/dev/null
-curl -sS --max-time 3 -o /dev/null http://127.0.0.1:8000/
+# Healthy only when PHP answers on the Swoole socket and Caddy answers on its
+# HTTP listener. Any HTTP status counts: applications need not define a route,
+# and a redirect to HTTPS still proves Caddy is serving. Caddy's own upstream
+# errors (502-504) mean Swoole is not reachable.
+curl -sS --max-time 5 -o /dev/null --unix-socket "${SWOOLE_SOCKET:-/tmp/swoole.sock}" http://localhost/
+status=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "${SWOOLE_HEALTHCHECK_URL:-http://127.0.0.1/}")
+case "$status" in
+    000|502|503|504) echo "Caddy answered $status" >&2; exit 1 ;;
+esac

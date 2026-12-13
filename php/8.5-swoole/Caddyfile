@@ -10,11 +10,13 @@
 	}
 
 	root /app/public/
-	encode zstd gzip
+	encode zstd br gzip
 
 	{$CADDY_SERVER_EXTRA_DIRECTIVES}
 
 	header ?Permissions-Policy "browsing-topics=()"
+	# reverse_proxy adds Via; PHP responses should look like they did under php_server.
+	header -Via
 
 	@phpRoute {
 		not path /.well-known/mercure*
@@ -23,9 +25,19 @@
 	rewrite @phpRoute index.php
 
 	@frontController path index.php
-	reverse_proxy @frontController 127.0.0.1:8000 {
+	reverse_proxy @frontController unix/{$SWOOLE_SOCKET:/tmp/swoole.sock} {
 		# Preserve the original URI after the front-controller rewrite.
 		rewrite {http.request.orig_uri}
+		# Swoole only sees the local socket; pass the connection like a SAPI would.
+		# Setting the headers replaces any value a client sent.
+		header_up X-Swoole-Remote-Addr {http.request.remote.host}
+		header_up X-Swoole-Remote-Port {http.request.remote.port}
+		header_up X-Swoole-Server-Port {http.request.port}
+		header_up X-Swoole-Scheme {http.request.scheme}
+		# Answer like Caddy's own file server does.
+		header_down Server Caddy
+		# Pass streamed responses on as PHP flushes them.
+		flush_interval -1
 	}
 
 	file_server {
