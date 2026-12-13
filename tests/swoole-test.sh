@@ -3,22 +3,46 @@ set -eu
 mkdir -p /app/config
 printf '<?php\n' > /app/config/preload.php
 php -v | grep "PHP ${PHP_VERSION:-8.5}"
-for extension in bcmath exif excimer gd gmp igbinary imagick intl mbstring pcntl pdo_pgsql redis swoole uuid xsl zip; do
+for extension in bcmath exif excimer gd gmp igbinary imagick inotify intl mbstring pcntl pdo_pgsql redis swoole uuid xsl zip; do
     # PHP expression, not shell expansion.
     # shellcheck disable=SC2016
     php -r 'exit(extension_loaded($argv[1]) ? 0 : 1);' "$extension"
 done
 php -r 'exit(extension_loaded("Zend OPcache") && !extension_loaded("xdebug") ? 0 : 1);'
-composer --version
-git --version
-caddy list-modules | grep '^http.handlers.mercure$'
-# An application with Symfony Runtime, without runtime/swoole in its vendor tree.
-cd /app
-composer require --no-interaction --no-progress --no-scripts --no-plugins \
-    'symfony/runtime:^8.0' 'symfony/http-kernel:^8.0' 'symfony/service-contracts:^3.0'
-# Generate autoload_runtime.php via the Symfony Composer plugin.
-composer config allow-plugins.symfony/runtime true
-composer dump-autoload --classmap-authoritative --no-interaction --no-scripts
+# Coroutines need the PostgreSQL and native cURL hooks.
+php --ri swoole | grep -q '^coroutine_pgsql => enabled'
+php --ri swoole | grep -q '^curl-native => enabled'
+caddy list-modules | grep -qx 'http.handlers.mercure'
+caddy list-modules | grep -qx 'http.encoders.br'
+getcap /usr/local/bin/caddy | grep -q 'cap_net_bind_service=ep'
+test -s /etc/ssl/certs/ca-certificates.crt
+# shellcheck disable=SC2016
+php -r '$d = new DateTimeImmutable("2026-07-01", new DateTimeZone("Europe/Amsterdam")); exit($d->format("P") === "+02:00" ? 0 : 1);'
+find /usr/local/bin /usr/local/lib -type f \( -name '*.so' -o -perm /111 \) -exec ldd '{}' ';' > /tmp/test-libraries.txt 2>&1
+if grep -q 'not found' /tmp/test-libraries.txt; then
+    cat /tmp/test-libraries.txt
+    exit 1
+fi
+
+if [ "${IMAGE_VARIANT:-dev}" = runtime ]; then
+    for tool in composer git gcc g++ phpize phpdbg php-cgi brotli zstd ssh; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            echo "Build tool unexpectedly present: $tool" >&2
+            exit 1
+        fi
+    done
+    test -z "$(find /usr/local/lib/php/extensions -name '*xdebug*')"
+    # The runtime has no Composer: use the application prepared at build time.
+    cp -R /fixtures/app/. /app/
+else
+    composer --version
+    git --version
+    docker-php-ext-enable xdebug
+    php -r 'exit(extension_loaded("xdebug") ? 0 : 1);'
+    rm -f /usr/local/etc/php/conf.d/*xdebug*.ini
+    sh /tests/swoole-app.sh /app
+fi
+
 sh /tests/swoole-http-test.sh
 # Caddy startup errors must also stop the worker.
 if start-swoole --config /does-not-exist > /tmp/missing-caddy.log 2>&1; then exit 1; fi

@@ -1,65 +1,135 @@
 <?php
 
+use Swoole\Coroutine;
+use Symfony\Component\Config\Loader\LoaderInterface;
 use Symfony\Component\HttpFoundation\Cookie;
+use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
-use Symfony\Component\HttpKernel\HttpKernelInterface;
-use Symfony\Component\HttpKernel\TerminableInterface;
+use Symfony\Component\HttpFoundation\Session\Session;
+use Symfony\Component\HttpFoundation\Session\SessionInterface;
+use Symfony\Component\HttpFoundation\Session\Storage\NativeSessionStorage;
+use Symfony\Component\HttpFoundation\StreamedResponse;
+use Symfony\Component\HttpKernel\Event\RequestEvent;
+use Symfony\Component\HttpKernel\Event\ResponseEvent;
+use Symfony\Component\HttpKernel\EventListener\AbstractSessionListener;
+use Symfony\Component\HttpKernel\Kernel;
 
 require_once dirname(__DIR__).'/vendor/autoload_runtime.php';
 
-return static function () {
-    return new class implements HttpKernelInterface, TerminableInterface {
-        private int $requests = 0;
-        private int $terminated = 0;
+/**
+ * A Symfony kernel without bundles, so the runtime can pool cloned instances.
+ */
+final class FixtureKernel extends Kernel
+{
+    public static int $requests = 0;
+    public static int $terminated = 0;
 
-        public function handle(Request $request, int $type = self::MAIN_REQUEST, bool $catch = true): Response
-        {
-            ++$this->requests;
+    public function registerBundles(): iterable
+    {
+        return [];
+    }
 
-            if ($request->getPathInfo() === '/session') {
-                // Exercise Symfony's actual session listener and native storage.
-                $listener = new class(null, false, ['cookie_secure' => false]) extends \Symfony\Component\HttpKernel\EventListener\AbstractSessionListener {
-                    protected function getSession(): ?\Symfony\Component\HttpFoundation\Session\SessionInterface
-                    {
-                        return new \Symfony\Component\HttpFoundation\Session\Session(
-                            new \Symfony\Component\HttpFoundation\Session\Storage\NativeSessionStorage(['cookie_secure' => false]),
-                        );
+    public function registerContainerConfiguration(LoaderInterface $loader): void
+    {
+    }
+
+    public function getProjectDir(): string
+    {
+        return dirname(__DIR__);
+    }
+
+    public function handle(Request $request, int $type = self::MAIN_REQUEST, bool $catch = true): Response
+    {
+        $this->boot();
+        ++self::$requests;
+        // Each pooled kernel owns a separate container.
+        $kernelId = (string) spl_object_id($this->getContainer());
+
+        switch ($request->getPathInfo()) {
+            case '/sleep':
+                $start = microtime(true);
+                // Hooked by SWOOLE_HOOK_ALL: yields to other requests while waiting.
+                usleep(1000 * $request->query->getInt('ms', 500));
+
+                return new JsonResponse([
+                    'pid' => getmypid(),
+                    'kernel' => $kernelId,
+                    'coroutine' => class_exists(Coroutine::class) ? Coroutine::getCid() : -1,
+                    'start' => $start,
+                    'end' => microtime(true),
+                ]);
+            case '/text':
+                return new Response(str_repeat("Compressible text.\n", 200), 200, ['Content-Type' => 'text/plain']);
+            case '/stream':
+                return new StreamedResponse(static function (): void {
+                    foreach (['one', 'two', 'three'] as $chunk) {
+                        echo $chunk, "\n";
+                        flush();
                     }
-                };
-                $listener->onKernelRequest(new \Symfony\Component\HttpKernel\Event\RequestEvent($this, $request, $type));
-                $session = $request->getSession();
-                $visits = $session->get('visits', 0) + 1;
-                $session->set('visits', $visits);
-                $response = new Response((string) $visits);
-                $listener->onKernelResponse(new \Symfony\Component\HttpKernel\Event\ResponseEvent($this, $request, $type, $response));
-                $listener->reset();
+                }, 200, ['Content-Type' => 'text/plain']);
+            case '/upload':
+                return new JsonResponse([
+                    'post' => $request->request->all(),
+                    'content' => $request->getContent(),
+                    'files' => array_map(static fn ($file) => $file instanceof \Symfony\Component\HttpFoundation\File\UploadedFile ? [
+                        'error' => $file->getError(),
+                        'size' => $file->isValid() ? $file->getSize() : 0,
+                        'valid' => $file->isValid(),
+                    ] : null, $request->files->all()),
+                ]);
+            case '/fail':
+                throw new \RuntimeException('Fixture failure');
+            case '/session':
+                return $this->session($request, $type);
+        }
 
-                return $response;
+        $response = new Response('PHP fallback', 200, [
+            'Content-Type' => 'text/plain',
+            'Cache-Control' => 'private, no-store',
+            'X-Worker-Pid' => (string) getmypid(),
+            'X-Kernel' => $kernelId,
+            'X-Worker-Requests' => (string) self::$requests,
+            'X-Terminated' => (string) self::$terminated,
+            'X-Request-Uri' => $request->getRequestUri(),
+            'X-Client-Ip' => $request->getClientIp(),
+            'X-Multi' => ['one', 'two'],
+            'X-Scheme' => $request->getScheme(),
+            'X-Port' => (string) $request->getPort(),
+            'X-Request-Method' => $request->getMethod(),
+            'X-Request-Body' => $request->getContent(),
+            'X-Swoole-Leak' => (string) $request->headers->get('X-Swoole-Scheme', 'none'),
+        ]);
+        $response->headers->setCookie(Cookie::create('first', '1'));
+        $response->headers->setCookie(Cookie::create('second', '2'));
+
+        return $response;
+    }
+
+    public function terminate(Request $request, Response $response): void
+    {
+        ++self::$terminated;
+    }
+
+    private function session(Request $request, int $type): Response
+    {
+        // Exercise Symfony's actual session listener and native storage.
+        $listener = new class(null, false, ['cookie_secure' => false]) extends AbstractSessionListener {
+            protected function getSession(): ?SessionInterface
+            {
+                return new Session(new NativeSessionStorage(['cookie_secure' => false]));
             }
+        };
+        $listener->onKernelRequest(new RequestEvent($this, $request, $type));
+        $session = $request->getSession();
+        $visits = $session->get('visits', 0) + 1;
+        $session->set('visits', $visits);
+        $response = new Response((string) $visits);
+        $listener->onKernelResponse(new ResponseEvent($this, $request, $type, $response));
+        $listener->reset();
 
-            $response = new Response('PHP fallback', 200, [
-                'Content-Type' => 'text/plain',
-                'Cache-Control' => 'private, no-store',
-                'X-Worker-Pid' => (string) getmypid(),
-                'X-Worker-Requests' => (string) $this->requests,
-                'X-Terminated' => (string) $this->terminated,
-                'X-Request-Uri' => $request->getRequestUri(),
-                'X-Client-Ip' => $request->getClientIp(),
-                'X-Multi' => ['one', 'two'],
-                'X-Scheme' => $request->getScheme(),
-                'X-Request-Method' => $request->getMethod(),
-                'X-Request-Body' => $request->getContent(),
-            ]);
-            $response->headers->setCookie(Cookie::create('first', '1'));
-            $response->headers->setCookie(Cookie::create('second', '2'));
+        return $response;
+    }
+}
 
-            return $response;
-        }
-
-        public function terminate(Request $request, Response $response): void
-        {
-            ++$this->terminated;
-        }
-    };
-};
+return static fn (array $context) => new FixtureKernel('prod', false);

@@ -1,22 +1,65 @@
 #!/usr/bin/env sh
 set -eu
 
-echo "✓ Checking static asset serving..."
 test_dir=$(mktemp -d)
 server_pid=
 cleanup() {
     result=$?
     if [ "$result" -ne 0 ] && [ -f "$test_dir/server.log" ]; then cat "$test_dir/server.log"; fi
-    if [ -n "$server_pid" ]; then
-        kill "$server_pid" 2>/dev/null || true
-        wait "$server_pid" 2>/dev/null || true
-    fi
+    stop_server
     rm -rf "$test_dir"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-mkdir -p /app/public/assets
+export SERVER_NAME=http://127.0.0.1:8080
+export CADDY_GLOBAL_OPTIONS=''
+export SWOOLE_MAX_REQUESTS=0
+export SWOOLE_HEALTHCHECK_URL="$SERVER_NAME/"
+
+start_server() {
+    # Append: PHP reopens /proc/self/fd/2 for error_log, which would otherwise
+    # write at offset 0 and be overwritten by Caddy's output.
+    start-swoole >> "$test_dir/server.log" 2>&1 &
+    server_pid=$!
+    attempt=0
+    until curl -fsS --max-time 2 "$SERVER_NAME/state" -o /dev/null 2>/dev/null; do
+        attempt=$((attempt + 1))
+        if [ "$attempt" -ge 100 ] || ! kill -0 "$server_pid" 2>/dev/null; then
+            cat "$test_dir/server.log"
+            exit 1
+        fi
+        sleep 0.1
+    done
+}
+stop_server() {
+    if [ -n "$server_pid" ]; then
+        kill "$server_pid" 2>/dev/null || true
+        wait "$server_pid" 2>/dev/null || true
+        server_pid=
+    fi
+}
+request() {
+    curl -fsS --max-time 10 -D "$test_dir/headers" -o "$test_dir/body" "$@"
+}
+status() {
+    curl -sS --max-time 10 -o "$test_dir/body" -w '%{http_code}' "$@"
+}
+header() {
+    sed -n "s/^$1: *//Ip" "$test_dir/headers" | tr -d '\r'
+}
+assert_header() {
+    if ! grep -Eiq "$1" "$test_dir/headers"; then
+        cat "$test_dir/headers"
+        echo "Missing expected header: $1" >&2
+        exit 1
+    fi
+}
+now_ms() {
+    echo $(($(date +%s%N) / 1000000))
+}
+
+mkdir -p /app/public/assets /app/watched
 if [ -d /fixtures ]; then
     cp /fixtures/test.css* /app/public/assets/
 else
@@ -28,35 +71,13 @@ echo '<?php echo "must stay hidden";' > /app/public/secret.php
 for extension in br zst gz; do
     cp /app/public/secret.php "/app/public/secret.php.$extension"
 done
+# Small limits, so the upload tests stay fast.
+printf 'post_max_size = 1M\nupload_max_filesize = 256K\n' > "$PHP_INI_DIR/conf.d/95-test-limits.ini"
+caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1
 
-export SERVER_NAME=http://127.0.0.1:8080
-export CADDY_GLOBAL_OPTIONS=''
-export SWOOLE_WORKERS=1
-export SWOOLE_MAX_REQUESTS=0
-caddy validate --config /etc/caddy/Caddyfile
-start-swoole > "$test_dir/server.log" 2>&1 &
-server_pid=$!
-
-attempt=0
-until curl -fsS "$SERVER_NAME/assets/test.css" -o /dev/null 2>/dev/null; do
-    attempt=$((attempt + 1))
-    if [ "$attempt" -ge 50 ] || ! kill -0 "$server_pid" 2>/dev/null; then
-        cat "$test_dir/server.log"
-        exit 1
-    fi
-    sleep 0.1
-done
-
-request() {
-    curl -fsS -D "$test_dir/headers" -o "$test_dir/body" "$@"
-}
-assert_header() {
-    if ! grep -Eiq "$1" "$test_dir/headers"; then
-        cat "$test_dir/headers"
-        echo "Missing expected header: $1" >&2
-        exit 1
-    fi
-}
+echo "✓ Static files..."
+export SWOOLE_WORKERS=1 SWOOLE_KERNELS=4
+start_server
 
 # Byte equality proves the server used the build artifact, not live encoding.
 for encoding in br zstd gzip; do
@@ -70,89 +91,187 @@ for encoding in br zstd gzip; do
     assert_header '^Content-Type: text/css'
     assert_header '^Vary:.*Accept-Encoding'
     cmp "$test_dir/body" "/app/public/assets/test.css.$extension"
-    echo "  - $encoding sidecar served verbatim ✓"
 done
-
 request -H 'Accept-Encoding: br, zstd, gzip' "$SERVER_NAME/assets/test.css"
 assert_header '^Content-Encoding: br'
 request -H 'Accept-Encoding: br;q=0.5, gzip;q=1' "$SERVER_NAME/assets/test.css"
 assert_header '^Content-Encoding: gzip'
-
 # Identity responses, including clients explicitly rejecting all encodings.
 request -H 'Accept-Encoding: br;q=0, zstd;q=0, gzip;q=0' "$SERVER_NAME/assets/test.css"
 if grep -qi '^Content-Encoding:' "$test_dir/headers"; then exit 1; fi
 cmp "$test_dir/body" /app/public/assets/test.css
 if grep -qi '^Cache-Control:' "$test_dir/headers"; then exit 1; fi
 assert_header '^Last-Modified:'
-etag=$(sed -n 's/^[Ee][Tt][Aa][Gg]: *//p' "$test_dir/headers" | tr -d '\r')
+assert_header '^Permissions-Policy: browsing-topics=\(\)'
+etag=$(header etag)
 test -n "$etag"
 request -H "If-None-Match: $etag" "$SERVER_NAME/assets/test.css"
 assert_header '^HTTP/1.1 304'
 request -H 'Accept-Encoding: br' "$SERVER_NAME/assets/test.css"
-etag=$(sed -n 's/^[Ee][Tt][Aa][Gg]: *//p' "$test_dir/headers" | tr -d '\r')
+etag=$(header etag)
 request -H 'Accept-Encoding: br' -H "If-None-Match: $etag" "$SERVER_NAME/assets/test.css"
 assert_header '^HTTP/1.1 304'
-
 request -H 'Accept-Encoding: identity' -H 'Range: bytes=0-9' "$SERVER_NAME/assets/test.css"
 assert_header '^HTTP/1.1 206'
 test "$(wc -c < "$test_dir/body" | tr -d ' ')" -eq 10
 request -I -H 'Accept-Encoding: br' "$SERVER_NAME/assets/test.css"
 assert_header '^Content-Encoding: br'
-
-# No sidecars: live gzip still works and returns the original content.
+# No sidecars: live compression still works and returns the original content.
 request -H 'Accept-Encoding: gzip' "$SERVER_NAME/assets/fallback.css"
 assert_header '^Content-Encoding: gzip'
-gzip -dc "$test_dir/body" > "$test_dir/decoded"
-cmp "$test_dir/decoded" /app/public/assets/fallback.css
+gzip -dc "$test_dir/body" | cmp - /app/public/assets/fallback.css
 request "$SERVER_NAME/assets/fallback.css"
 cmp "$test_dir/body" /app/public/assets/fallback.css
+for path in /secret.php /secret.php.br /secret.php.zst /secret.php.gz /.well-known/mercure; do
+    test "$(status "$SERVER_NAME$path")" = 404
+done
 
+echo "✓ PHP requests..."
 for path in /application-route /assets/missing.css; do
     request "$SERVER_NAME$path"
     assert_header '^Cache-Control: (private, no-store|no-store, private)'
     test "$(cat "$test_dir/body")" = 'PHP fallback'
 done
-for path in /secret.php /secret.php.br /secret.php.zst /secret.php.gz; do
-    status=$(curl -sS -o /dev/null -w '%{http_code}' "$SERVER_NAME$path")
-    test "$status" = 404
-done
-status=$(curl -sS -o /dev/null -w '%{http_code}' "$SERVER_NAME/.well-known/mercure")
-test "$status" = 404
-echo "  - negotiation, validators, ranges, HEAD, live compression and PHP routing ✓"
-
-# The same application instance serves repeated requests and terminates each one.
+# Dynamic responses are compressed on the fly, Brotli included.
+request -H 'Accept-Encoding: br' "$SERVER_NAME/text"
+assert_header '^Content-Encoding: br'
+assert_header '^Server: Caddy'
+if grep -Eqi 'swoole|^Via:' "$test_dir/headers"; then exit 1; fi
 request "$SERVER_NAME/state?first=1"
 assert_header '^X-Request-Uri: /state\?first=1'
 assert_header '^Set-Cookie: first=1'
 assert_header '^Set-Cookie: second=2'
 assert_header '^X-Multi: one'
 assert_header '^X-Multi: two'
-http_worker_pid=$(sed -n 's/^[Xx]-[Ww]orker-[Pp]id: *//p' "$test_dir/headers" | tr -d '\r')
-requests=$(sed -n 's/^[Xx]-[Ww]orker-[Rr]equests: *//p' "$test_dir/headers" | tr -d '\r')
+assert_header '^X-Port: 8080'
+worker_pid=$(header x-worker-pid)
+requests=$(header x-worker-requests)
 request -X POST --data 'payload' "$SERVER_NAME/state?second=2"
-assert_header "^X-Worker-Pid: $http_worker_pid"
+assert_header "^X-Worker-Pid: $worker_pid"
 assert_header "^X-Worker-Requests: $((requests + 1))"
+# kernel.terminate ran for every earlier request.
 assert_header "^X-Terminated: $requests"
 assert_header '^X-Request-Method: POST'
 assert_header '^X-Request-Body: payload'
-assert_header '^X-Request-Uri: /state\?second=2'
 # Request data must not leak into the next request.
 request "$SERVER_NAME/clean"
 assert_header '^X-Request-Method: GET'
+test -z "$(header x-request-body)"
 assert_header '^X-Scheme: http'
-# Caddy must discard spoofed forwarding headers from an untrusted client.
-request -H 'X-Forwarded-For: 203.0.113.123' -H 'X-Forwarded-Proto: https' "$SERVER_NAME/clean"
+# Caddy must discard spoofed forwarding headers and private headers from clients.
+request -H 'X-Forwarded-For: 203.0.113.123' -H 'X-Forwarded-Proto: https' \
+    -H 'X-Swoole-Remote-Addr: 203.0.113.7' -H 'X-Swoole-Scheme: https' "$SERVER_NAME/clean"
 assert_header '^X-Client-Ip: 127.0.0.1'
 assert_header '^X-Scheme: http'
-assert_header '^X-Request-Uri: /clean'
+assert_header '^X-Swoole-Leak: none'
+# HEAD keeps headers without a body.
+request -I "$SERVER_NAME/clean"
+assert_header '^HTTP/1.1 200'
+assert_header '^X-Request-Method: HEAD'
+request "$SERVER_NAME/stream"
+test "$(cat "$test_dir/body")" = "$(printf 'one\ntwo\nthree')"
+# A failing request answers 500 and the worker keeps serving.
+test "$(status "$SERVER_NAME/fail")" = 500
+grep -q 'Fixture failure' "$test_dir/server.log"
+request "$SERVER_NAME/clean"
+assert_header "^X-Worker-Pid: $worker_pid"
 # Sessions persist for the same cookie and stay isolated for another client.
 request -c "$test_dir/cookies" "$SERVER_NAME/session"
 test "$(cat "$test_dir/body")" = 1
-assert_header '^Set-Cookie:'
 request -b "$test_dir/cookies" "$SERVER_NAME/session"
 test "$(cat "$test_dir/body")" = 2
 request "$SERVER_NAME/session"
 test "$(cat "$test_dir/body")" = 1
+
+echo "✓ PHP upload limits..."
+head -c 1000 /dev/urandom > "$test_dir/small.bin"
+head -c 300000 /dev/urandom > "$test_dir/large.bin"
+head -c 1100000 /dev/urandom > "$test_dir/huge.bin"
+request -F name=value -F "file=@$test_dir/small.bin" "$SERVER_NAME/upload"
+grep -q '"post":{"name":"value"}' "$test_dir/body"
+grep -q '"file":{"error":0,"size":1000,"valid":true}' "$test_dir/body"
+grep -q '"content":""' "$test_dir/body"
+# Over upload_max_filesize: the file is reported like PHP does (UPLOAD_ERR_INI_SIZE).
+request -F name=value -F "file=@$test_dir/large.bin" "$SERVER_NAME/upload"
+grep -q '"post":{"name":"value"}' "$test_dir/body"
+grep -q '"file":{"error":1,"size":0,"valid":false}' "$test_dir/body"
+# Over post_max_size: no parameters, files or body, like PHP.
+request -F name=value -F "file=@$test_dir/huge.bin" "$SERVER_NAME/upload"
+grep -q '"post":\[\],"content":"","files":\[\]' "$test_dir/body"
+grep -q 'POST Content-Length of .* exceeds the limit of 1048576 bytes' "$test_dir/server.log"
+request --data 'a=1&b[]=2' "$SERVER_NAME/upload"
+grep -q '"post":{"a":"1","b":\["2"\]}' "$test_dir/body"
+test -z "$(find /tmp -maxdepth 1 -name 'swoole.upfile.*')"
+
+echo "✓ Coroutines: one worker serves overlapping requests on separate kernels..."
+started=$(now_ms)
+clients=
+for i in 1 2 3 4 5 6 7 8; do
+    curl -fsS --max-time 10 -o "$test_dir/sleep-$i.json" "$SERVER_NAME/sleep?ms=600" &
+    clients="$clients $!"
+done
+for client in $clients; do
+    wait "$client"
+done
+elapsed=$(($(now_ms) - started))
+# Sequentially 8 × 600 ms = 4.8 s; four kernels need two rounds (~1.2 s).
+echo "  - 8 × 600 ms requests on 1 worker with 4 kernels took ${elapsed} ms"
+test "$elapsed" -lt 2400
+# One worker process, four kernels, and requests that overlap in time never share a kernel.
+# shellcheck disable=SC2016
+php -r '
+$requests = array_map(fn ($f) => json_decode(file_get_contents($f), true), glob($argv[1]."/sleep-*.json"));
+if (count(array_unique(array_column($requests, "pid"))) !== 1 || count(array_unique(array_column($requests, "kernel"))) !== 4) {
+    fwrite(STDERR, "Expected one worker and four kernels\n");
+    exit(1);
+}
+foreach ($requests as $i => $a) {
+    foreach ($requests as $j => $b) {
+        if ($i < $j && $a["kernel"] === $b["kernel"] && $a["start"] < $b["end"] && $b["start"] < $a["end"]) {
+            fwrite(STDERR, "Overlapping requests shared a kernel\n");
+            exit(1);
+        }
+    }
+}' "$test_dir"
+
+echo "✓ Graceful shutdown finishes in-flight requests..."
+curl -fsS --max-time 10 -o "$test_dir/inflight.json" "$SERVER_NAME/sleep?ms=1500" &
+inflight=$!
+sleep 0.3
+kill -TERM "$server_pid"
+wait "$inflight"
+grep -q '"pid"' "$test_dir/inflight.json"
+wait "$server_pid"
+server_pid=
+if swoole-healthcheck 2>/dev/null; then exit 1; fi
+
+echo "✓ Without coroutines..."
+SWOOLE_COROUTINES=0 start_server
+request "$SERVER_NAME/sleep?ms=10"
+grep -q '"coroutine":-1' "$test_dir/body"
+stop_server
+
+for mode in poll inotify; do
+    echo "✓ File watcher ($mode) reloads workers..."
+    SWOOLE_WATCH=/app/watched SWOOLE_WATCH_MODE=$mode SWOOLE_WATCH_INTERVAL=100 start_server
+    request "$SERVER_NAME/state"
+    before=$(header x-worker-pid)
+    sleep 0.3
+    echo change > /app/watched/file.txt
+    attempt=0
+    while :; do
+        request "$SERVER_NAME/state"
+        if [ "$(header x-worker-pid)" != "$before" ]; then break; fi
+        attempt=$((attempt + 1))
+        test "$attempt" -lt 50
+        sleep 0.1
+    done
+    rm /app/watched/file.txt
+    stop_server
+done
+
+echo "✓ Healthcheck and supervision..."
+start_server
 swoole-healthcheck
 # If the Swoole master exits, the supervisor must also stop Caddy.
 kill -TERM "$(cat /tmp/swoole.pid)"
@@ -160,7 +279,6 @@ attempt=0
 while kill -0 "$server_pid" 2>/dev/null; do
     attempt=$((attempt + 1))
     if [ "$attempt" -ge 50 ]; then
-        cat "$test_dir/server.log"
         echo 'Supervisor survived worker exit' >&2
         exit 1
     fi
@@ -169,3 +287,4 @@ done
 if wait "$server_pid"; then exit 1; fi
 server_pid=
 if swoole-healthcheck 2>/dev/null; then exit 1; fi
+rm "$PHP_INI_DIR/conf.d/95-test-limits.ini"
