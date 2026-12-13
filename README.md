@@ -166,26 +166,31 @@ and [Symfony AssetMapper precompression](https://symfony.com/doc/current/fronten
 
 ### PHP (Swoole)
 
-PHP 8.5 CLI with Swoole 6.2.4, the same PHP extensions, disabled Xdebug,
-Composer and asset compression tools as the FrankenPHP development image.
-Caddy (from the Mercure image) handles TLS, HTTP/2, HTTP/3, Mercure, static files,
-and precompressed Brotli/Zstandard/gzip sidecars. Dynamic requests go to a
-persistent Swoole worker on loopback port 8000. On-demand compression uses
-Zstandard/gzip.
+PHP 8.5 CLI with Swoole 6.2.7 (coroutine hooks for PostgreSQL, native cURL,
+sockets, files and sleep), the same PHP extensions, disabled Xdebug, Composer and
+asset compression tools as the FrankenPHP development image. Caddy (with Mercure
+and the Brotli encoder) handles TLS, HTTP/2, HTTP/3, Mercure, static files,
+precompressed Brotli/Zstandard/gzip sidecars and on-the-fly Zstandard/Brotli/gzip
+compression, with the same Caddyfile hooks as the FrankenPHP image. PHP requests go
+to a Swoole HTTP server on a Unix socket (`/tmp/swoole.sock`).
+
+Two variants are published, as for FrankenPHP:
+
+| Image | Use |
+| --- | --- |
+| `ghcr.io/frankverhoeven/php-8.5-swoole:latest` | development and build stages: Composer, Git, Xdebug (disabled), compression tools |
+| `ghcr.io/frankverhoeven/php-8.5-swoole:runtime` | production: build tools, headers, Composer and Xdebug removed, flattened to one layer |
 
 For Symfony applications using `vendor/autoload_runtime.php`, change the base
-image to `ghcr.io/frankverhoeven/php-8.5-swoole`. Keep the application in `/app`,
-the public directory at `/app/public`, and the preload file at
-`/app/config/preload.php`. The image bundles
-[`runtime/swoole` 1.0.0](https://github.com/php-runtime/swoole), registers its
-autoloader alongside the application's Composer loader, and selects it only during HTTP startup.
-The pinned adapter includes fixes for query strings and repeated response headers
-(including cookies). No Composer dependency or front-controller change is required. Console commands
-retain the application's own runtime. Supported Symfony Runtime versions are
-5.4.26+, 6.3.2+, 7.x and 8.x (within the adapter's constraints).
+image. Keep the application in `/app`, the front controller at
+`/app/public/index.php`, and the preload file at `/app/config/preload.php`. The
+image ships its own Symfony Runtime (`SwooleRuntime\Runtime`, in
+`/usr/local/lib/swoole-runtime`) and selects it only during HTTP startup; console
+commands keep the application's own runtime. No Composer dependency or
+front-controller change is required.
 
 ```Dockerfile
-FROM ghcr.io/frankverhoeven/php-8.5-swoole
+FROM ghcr.io/frankverhoeven/php-8.5-swoole:runtime
 ```
 
 ```yaml
@@ -201,34 +206,93 @@ services:
         environment:
             SERVER_NAME: localhost
             SWOOLE_WORKERS: 2
-            SWOOLE_MAX_REQUESTS: 1000
+            SWOOLE_KERNELS: 4
             CADDY_SERVER_LOG_OPTIONS: 'level WARN'
 ```
+
+#### Coroutines and request isolation
+
+Coroutines are on: a worker process serves several requests at once, switching
+between them while one waits for PostgreSQL, Redis, HTTP or the file system. Every
+request checks out a whole Symfony kernel from the worker's pool for its entire
+lifetime, `kernel.terminate` included. The pool holds `SWOOLE_KERNELS` clones of the
+application kernel, each booted with its own container, so request-scoped services
+(request stack, security token, entity manager and database connection, Twig,
+Redis clients) are never shared between concurrent requests. When all kernels are
+busy, further requests wait for one. A worker therefore keeps up to
+`SWOOLE_KERNELS` database connections open, and memory per worker grows with the
+number of kernels; `memory_limit` applies to the whole worker process.
+
+State that PHP keeps per process is still shared between the coroutines of a
+worker, and applications must not rely on it per request:
+
+- native sessions (`session_start()`, `$_SESSION`, `session_id()`): use a session
+  storage that keeps the session in the request, not Symfony's native storage;
+- superglobals, `ini_set()`, `setlocale()`, `date_default_timezone_set()`,
+  `error_reporting()` and the error and exception handlers;
+- static properties and other process-wide singletons, such as the Sentry SDK's
+  current hub (Sentry PHP 4.38+ accepts a coroutine-aware context storage).
+
+Applications other than a Symfony `KernelInterface` cannot be cloned; they are
+served one request at a time per worker, with a warning. With
+`SWOOLE_COROUTINES=0` each worker serves one request at a time with one kernel.
+
+#### Settings
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SWOOLE_WORKERS` | `2` | worker processes |
+| `SWOOLE_KERNELS` | `4` | kernels, and so concurrent requests, per worker |
+| `SWOOLE_COROUTINES` | `1` | `0` serves one request at a time per worker |
+| `SWOOLE_MAX_REQUESTS` | `1000` | requests before a worker is replaced (`0`: never) |
+| `SWOOLE_MAX_WAIT_TIME` | `10` | seconds a stopping or reloading worker may finish its requests |
+| `SWOOLE_MAX_REQUEST_BODY` | `134217728` (128 MiB) | largest request body accepted at all; larger bodies are refused before PHP |
+| `SWOOLE_WATCH` | | paths whose changes reload the workers (development) |
+| `SWOOLE_WATCH_MODE` | `auto` | `inotify`, `poll`, or both (`auto`) |
+| `SWOOLE_WATCH_INTERVAL` | `500` | polling interval in milliseconds |
+| `SWOOLE_ENTRYPOINT` | `/app/public/index.php` | front controller |
+| `SWOOLE_HEALTHCHECK_URL` | `http://127.0.0.1/` | URL the healthcheck requests through Caddy |
+
+The runtime applies `post_max_size` and `upload_max_filesize` the way PHP's SAPIs
+do: a body over `post_max_size` arrives without parameters, files or content (and a
+warning is logged), and a file over `upload_max_filesize` arrives with
+`UPLOAD_ERR_INI_SIZE`.
 
 `SERVER_NAME`, `CADDY_GLOBAL_OPTIONS`, `CADDY_EXTRA_CONFIG`,
 `CADDY_SERVER_EXTRA_DIRECTIVES` (including Mercure) and
 `CADDY_SERVER_LOG_OPTIONS` remain available. The Caddyfile lives at
 `/etc/caddy/Caddyfile`. Caddy state uses `/data` and `/config`, as in FrankenPHP.
-The default healthcheck checks both the Caddy admin API and a Swoole HTTP worker;
-override it if disabling or moving the admin API.
+Caddy replaces `X-Forwarded-*` headers from untrusted clients; behind a reverse
+proxy, trust it with `CADDY_GLOBAL_OPTIONS: "servers { trusted_proxies static private_ranges }"`.
+The client address, port and scheme reach PHP as `REMOTE_ADDR`, `REMOTE_PORT`,
+`SERVER_PORT` and `HTTPS`, as under a SAPI.
 
-FrankenPHP-specific `FRANKENPHP_*` directives, `hot_reload`, and direct calls to
-`frankenphp_handle_request()` are not supported. This replacement targets
-Symfony Runtime front controllers, not arbitrary FrankenPHP worker scripts.
-Use `SWOOLE_WORKERS` (default 2) to set worker count and `SWOOLE_MAX_REQUESTS`
-(default 1000, 0 for unlimited) to recycle workers. Coroutines are disabled to
-keep shared application services sequential within each worker. Restart the
-container to load source changes, or enable the shared development INI and
-restart as needed. Applications overriding their runtime in PHP or customizing
-`APP_RUNTIME_OPTIONS` should review those settings when switching.
+The healthcheck passes only when a Swoole worker answers on the socket and Caddy
+serves `SWOOLE_HEALTHCHECK_URL` without a gateway error. The entrypoint supervises
+both services and stops the container if either exits. On `SIGTERM` it stops Caddy
+first, which finishes the requests in flight, and then Swoole. Command overrides
+such as `php bin/console` and `composer install` work as usual.
 
-The entrypoint supervises both services and stops the container if either
-exits. Command overrides such as `php bin/console` and `composer install`
-work as usual. Existing FrankenPHP images and build targets remain available.
-CI tests and publishes Swoole for amd64 and arm64 under `latest` and version tags.
+#### Development
+
+`SWOOLE_WATCH` reloads the workers when a watched file changes; enable the shared
+development INI (it turns on `opcache.validate_timestamps`) so reloaded workers
+compile the changed files. inotify events from macOS bind mounts arrive in
+OrbStack; where they do not, `SWOOLE_WATCH_MODE=poll` detects changes by
+modification time and size. Changes to the runtime itself, the Caddyfile or the
+environment need a container restart. Xdebug reads its triggers once per process,
+so the runtime connects to the debugger per request when `XDEBUG_SESSION`,
+`XDEBUG_TRIGGER` or `XDEBUG_PROFILE` is present (cookie, query or header). While a
+request is paused at a breakpoint the whole worker waits; use one worker in
+development. Sampling profilers such as Excimer see all coroutines of a worker.
+
+Swoole is built without io_uring, which Docker's default seccomp profile blocks.
+
+CI tests and publishes both Swoole variants for amd64 and arm64 under `latest`,
+`runtime` and version tags.
 
 ```sh
-make swoole-build swoole-test
+make swoole-build swoole-test swoole-size
 # Intel hosts: make swoole-build swoole-test SWOOLE_PLATFORM=linux/amd64
 # Or: docker compose -f tests/docker-compose.test.yml run --build --rm php-swoole
 ```

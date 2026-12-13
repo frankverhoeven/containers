@@ -32,17 +32,24 @@ jobs:
                     - { name: linux/amd64, runs: ubuntu-24.04 }
                     - { name: linux/arm64, runs: ubuntu-24.04-arm }
                 php: ['8.5', '8.6']
-                variant: [debian, frankenphp, frankenphp-runtime, swoole]
+                variant: [debian, frankenphp, frankenphp-runtime, swoole, swoole-runtime]
                 exclude:
                     # Swoole has no PHP 8.6 support upstream yet.
                     -   php: '8.6'
                         variant: swoole
+                    -   php: '8.6'
+                        variant: swoole-runtime
                 include:
                     -   variant: swoole
                         directory: swoole
                         test_script: swoole-test.sh
-                        target: ""
+                        target: dev
                         image_variant: dev
+                    -   variant: swoole-runtime
+                        directory: swoole
+                        test_script: swoole-test.sh
+                        target: runtime-test
+                        image_variant: runtime
                     -   variant: debian
                         directory: fpm
                         test_script: php-test.sh
@@ -143,9 +150,16 @@ jobs:
                         path: php/8.5-swoole
                         image: ghcr.io/${{ github.repository_owner }}/php-8.5-swoole
                         digest: php-8.5-swoole
-                        target: ""
+                        target: dev
                         version_suffix: ""
                         channel: latest
+                    -   name: PHP 8.5 Swoole Runtime
+                        path: php/8.5-swoole
+                        image: ghcr.io/${{ github.repository_owner }}/php-8.5-swoole
+                        digest: php-8.5-swoole-runtime
+                        target: runtime
+                        version_suffix: -runtime
+                        channel: runtime
                     -   name: PHP 8.6 FPM
                         path: php/8.6-fpm
                         image: ghcr.io/${{ github.repository_owner }}/php-8.6-fpm
@@ -262,9 +276,16 @@ jobs:
                         path: php/8.5-swoole
                         image: ghcr.io/${{ github.repository_owner }}/php-8.5-swoole
                         digest: php-8.5-swoole
-                        target: ""
+                        target: dev
                         version_suffix: ""
                         channel: latest
+                    -   name: PHP 8.5 Swoole Runtime
+                        path: php/8.5-swoole
+                        image: ghcr.io/${{ github.repository_owner }}/php-8.5-swoole
+                        digest: php-8.5-swoole-runtime
+                        target: runtime
+                        version_suffix: -runtime
+                        channel: runtime
                     -   name: PHP 8.6 FPM
                         path: php/8.6-fpm
                         image: ghcr.io/${{ github.repository_owner }}/php-8.6-fpm
