@@ -88,6 +88,11 @@ final class FixtureKernel extends Kernel
                 return new JsonResponse(['flags' => class_exists(\Swoole\Runtime::class) ? \Swoole\Runtime::getHookFlags() : 0]);
             case '/text':
                 return new Response(str_repeat("Compressible text.\n", 200), 200, ['Content-Type' => 'text/plain']);
+            case '/stream-large':
+                // 5 MiB in one echo: more than Swoole's 4 MiB output buffer.
+                return new StreamedResponse(static function (): void {
+                    echo str_repeat('x', 5 * 1024 * 1024);
+                }, 200, ['Content-Type' => 'application/octet-stream']);
             case '/stream':
                 return new StreamedResponse(static function (): void {
                     foreach (['one', 'two', 'three'] as $chunk) {

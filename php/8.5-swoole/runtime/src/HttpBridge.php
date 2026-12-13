@@ -143,9 +143,12 @@ final class HttpBridge
     private function stream(Response $response, SwooleResponse $swoole): void
     {
         // Output buffers are per coroutine in Swoole, so this captures only this response.
+        // One echo can exceed Swoole's output buffer, which refuses larger writes.
         ob_start(static function (string $buffer) use ($swoole): string {
             if ('' !== $buffer) {
-                $swoole->write($buffer);
+                foreach (str_split($buffer, self::CHUNK_SIZE) as $chunk) {
+                    $swoole->write($chunk);
+                }
             }
 
             return '';

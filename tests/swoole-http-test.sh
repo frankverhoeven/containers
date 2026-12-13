@@ -171,6 +171,8 @@ assert_header '^HTTP/1.1 200'
 assert_header '^X-Request-Method: HEAD'
 request "$SERVER_NAME/stream"
 test "$(cat "$test_dir/body")" = "$(printf 'one\ntwo\nthree')"
+request "$SERVER_NAME/stream-large"
+test "$(wc -c < "$test_dir/body")" -eq 5242880
 # A failing request answers 500 and the worker keeps serving.
 test "$(status "$SERVER_NAME/fail")" = 500
 grep -q 'Fixture failure' "$test_dir/server.log"
