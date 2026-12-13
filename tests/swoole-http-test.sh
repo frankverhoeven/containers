@@ -234,6 +234,13 @@ foreach ($requests as $i => $a) {
     }
 }' "$test_dir"
 
+# Network I/O yields; files, stdio and DNS functions stay blocking (see KernelPoolRunner).
+request "$SERVER_NAME/hooks"
+php -r '
+$flags = json_decode(file_get_contents($argv[1]), true)["flags"];
+$on = SWOOLE_HOOK_TCP | SWOOLE_HOOK_SLEEP | SWOOLE_HOOK_NATIVE_CURL | SWOOLE_HOOK_PDO_PGSQL | SWOOLE_HOOK_SOCKETS;
+$off = SWOOLE_HOOK_FILE | SWOOLE_HOOK_STDIO | SWOOLE_HOOK_NET_FUNCTION;
+exit(($flags & $on) === $on && 0 === ($flags & $off) ? 0 : 1);' "$test_dir/body"
 # Local file I/O does not switch coroutines, so state held while reading a file stays private.
 clients=
 for i in 1 2 3 4 5 6 7 8; do

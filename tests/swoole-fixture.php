@@ -76,6 +76,8 @@ final class FixtureKernel extends Kernel
                 }
 
                 return new Response('ok');
+            case '/hooks':
+                return new JsonResponse(['flags' => class_exists(\Swoole\Runtime::class) ? \Swoole\Runtime::getHookFlags() : 0]);
             case '/text':
                 return new Response(str_repeat("Compressible text.\n", 200), 200, ['Content-Type' => 'text/plain']);
             case '/stream':

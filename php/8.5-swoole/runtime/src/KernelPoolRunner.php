@@ -25,12 +25,16 @@ final class KernelPoolRunner implements RunnerInterface
 {
     /**
      * Network I/O (PostgreSQL, Redis, HTTP, sockets), sleep and processes yield to
-     * other requests. Local file I/O stays blocking: libraries keep process-wide state
-     * while they read files (Symfony's config loaders track the files they are loading
-     * in a static property while building the router and container caches), and a
-     * coroutine switch there would let concurrent requests see each other's state.
+     * other requests. Not hooked:
+     *  - local file I/O and stdio: libraries keep process-wide state while they read
+     *    files (Symfony's config loaders track the files they load in a static
+     *    property while building caches), and a coroutine switch there would let
+     *    concurrent requests see each other's state;
+     *  - DNS functions (gethostbyname(), dns_get_record(), checkdnsrr()): Swoole runs
+     *    them through a helper process that needs a writable ~/.swoole, so they fail
+     *    for www-data. They stay blocking, as in any other SAPI.
      */
-    private const HOOK_FLAGS = \SWOOLE_HOOK_ALL & ~(\SWOOLE_HOOK_FILE | \SWOOLE_HOOK_STDIO);
+    private const HOOK_FLAGS = \SWOOLE_HOOK_ALL & ~(\SWOOLE_HOOK_FILE | \SWOOLE_HOOK_STDIO | \SWOOLE_HOOK_NET_FUNCTION);
 
     private ?KernelPool $pool = null;
     private ?HttpBridge $bridge = null;

@@ -216,7 +216,9 @@ Coroutines are on: a worker process serves several requests at once, switching
 between them while one waits for PostgreSQL, Redis, HTTP or another network call.
 Local file I/O stays blocking: libraries hold process-wide state while they read
 files (Symfony's config loaders track the files they load in a static property
-while building caches), and switching there would mix up concurrent requests. Every
+while building caches), and switching there would mix up concurrent requests. DNS
+functions (`gethostbyname()`, `dns_get_record()`, `checkdnsrr()`) stay blocking
+too: Swoole's coroutine versions need a helper process and a writable `~/.swoole`. Every
 request checks out a whole Symfony kernel from the worker's pool for its entire
 lifetime, `kernel.terminate` included. The pool holds `SWOOLE_KERNELS` clones of the
 application kernel, each booted with its own container, so request-scoped services
