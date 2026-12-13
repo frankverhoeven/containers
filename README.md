@@ -252,11 +252,13 @@ served one request at a time per worker, with a warning. With
 | `SWOOLE_MAX_REQUESTS` | `1000` | requests before a worker is replaced (`0`: never) |
 | `SWOOLE_MAX_WAIT_TIME` | `10` | seconds a stopping or reloading worker may finish its requests |
 | `SWOOLE_MAX_REQUEST_BODY` | `134217728` (128 MiB) | largest request body accepted at all; larger bodies are refused before PHP |
+| `SWOOLE_REQUEST_TIMEOUT` | `30` | seconds before a request is cancelled at its next wait (`0`: never); see below |
 | `SWOOLE_WATCH` | | paths whose changes reload the workers (development) |
 | `SWOOLE_WATCH_MODE` | `auto` | `inotify`, `poll`, or both (`auto`) |
 | `SWOOLE_WATCH_INTERVAL` | `500` | polling interval in milliseconds |
 | `SWOOLE_ENTRYPOINT` | `/app/public/index.php` | front controller |
-| `SWOOLE_HEALTHCHECK_URL` | `http://127.0.0.1/` | URL the healthcheck requests through Caddy |
+| `SWOOLE_HEALTHCHECK_PORT` | `2020` | loopback port of Caddy's healthcheck site |
+| `SWOOLE_HEALTHCHECK_URL` | `http://127.0.0.1:2020/.swoole/health` | URL the healthcheck requests |
 
 The runtime applies `post_max_size` and `upload_max_filesize` the way PHP's SAPIs
 do: a body over `post_max_size` arrives without parameters, files or content (and a
@@ -272,8 +274,16 @@ proxy, trust it with `CADDY_GLOBAL_OPTIONS: "servers { trusted_proxies static pr
 The client address, port and scheme reach PHP as `REMOTE_ADDR`, `REMOTE_PORT`,
 `SERVER_PORT` and `HTTPS`, as under a SAPI.
 
-The healthcheck passes only when a Swoole worker answers on the socket and Caddy
-serves `SWOOLE_HEALTHCHECK_URL` without a gateway error. The entrypoint supervises
+The healthcheck requests `/.swoole/health` from a Caddy site of its own, on port
+`SWOOLE_HEALTHCHECK_PORT` (2020) bound to `127.0.0.1`, so it works whatever
+`SERVER_NAME` is and cannot be reached from outside the container. Caddy marks the
+request, and the worker answers it with its status before taking a kernel. The
+probe therefore proves that Caddy and a booted worker answer, without rendering the
+application, and passes while every kernel is busy. On the application's site that
+path reaches the application as before, and Caddy removes the marker header from
+every request. The answer is JSON with the worker's kernels (size and idle), its
+memory (usage, peak and `memory_limit`, for the whole worker) and the request
+timeout. The entrypoint supervises
 both services and stops the container if either exits. On `SIGTERM` it stops Caddy
 first, which finishes the requests in flight, and then Swoole. Command overrides
 such as `php bin/console` and `composer install` work as usual.
@@ -289,7 +299,26 @@ environment need a container restart. Xdebug reads its triggers once per process
 so the runtime connects to the debugger per request when `XDEBUG_SESSION`,
 `XDEBUG_TRIGGER` or `XDEBUG_PROFILE` is present (cookie, query or header). While a
 request is paused at a breakpoint the whole worker waits; use one worker in
-development. Sampling profilers such as Excimer see all coroutines of a worker.
+development, and `SWOOLE_REQUEST_TIMEOUT=0` so a long debugging session is not
+cancelled. Sampling profilers such as Excimer see all coroutines of a worker.
+
+Requests are dispatched to workers by upstream connection (`dispatch_mode` 2).
+Caddy keeps a pool of connections to the socket, and in the image tests concurrent
+requests spread evenly over the workers, both in bursts and with long and short
+requests mixed. Round robin piled long requests onto one worker, and Swoole's
+load-based modes (8 to 10) mostly sent a burst to a single worker.
+
+PHP's CLI SAPI, which Swoole runs under, always sets `max_execution_time` to `0`,
+whatever php.ini says. `SWOOLE_REQUEST_TIMEOUT` takes its place as far as
+coroutines allow. When a request exceeds it while waiting on I/O (database, Redis,
+HTTP, sleep), that wait throws `Swoole\Coroutine\CanceledException`, the
+application answers with its error response, and the worker's other requests carry
+on. A request waiting somewhere that cannot be interrupted throws when it resumes,
+which may be during `kernel.terminate`, whose remaining listeners then do not run.
+The request's kernel is then replaced by a freshly booted copy, as its
+connections may be left mid-query. A request that keeps the CPU busy cannot be
+interrupted: it holds its whole worker until it finishes, as coroutines switch only
+at I/O. Ending it would mean ending the worker process and every request on it.
 
 Swoole is built without io_uring, which Docker's default seccomp profile blocks.
 

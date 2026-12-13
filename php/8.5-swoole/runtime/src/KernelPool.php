@@ -19,6 +19,7 @@ use Symfony\Component\HttpKernel\KernelInterface;
 final class KernelPool
 {
     private ?Channel $channel = null;
+    private int $size;
 
     /** @var list<HttpKernelInterface> */
     private array $idle = [];
@@ -31,6 +32,7 @@ final class KernelPool
             error_log(\sprintf('Swoole serves %s one request at a time per worker: only a Symfony kernel can be pooled.', get_debug_type($application)));
             $size = 1;
         }
+        $this->size = $size;
         if ($coroutines) {
             $this->channel = new Channel($size);
         }
@@ -63,6 +65,47 @@ final class KernelPool
         }
 
         return $kernel;
+    }
+
+    /**
+     * Puts a fresh copy in place of a kernel whose services may be left mid-operation,
+     * such as a connection whose query was cancelled.
+     */
+    public function replace(HttpKernelInterface $kernel): void
+    {
+        if ($kernel instanceof KernelInterface) {
+            try {
+                // A cloned Symfony kernel starts unbooted with a container of its own.
+                $fresh = clone $kernel;
+                $fresh->boot();
+            } catch (\Throwable $exception) {
+                error_log(\sprintf('Could not replace a kernel, keeping it: %s', $exception));
+                $this->release($kernel);
+
+                return;
+            }
+
+            try {
+                // Closes the old kernel's connections now instead of whenever its
+                // container is garbage collected.
+                $kernel->shutdown();
+            } catch (\Throwable $exception) {
+                error_log(\sprintf('Could not shut down a replaced kernel: %s', $exception));
+            }
+            $kernel = $fresh;
+        }
+
+        $this->release($kernel);
+    }
+
+    public function size(): int
+    {
+        return $this->size;
+    }
+
+    public function idle(): int
+    {
+        return null === $this->channel ? \count($this->idle) : $this->channel->length();
     }
 
     public function release(HttpKernelInterface $kernel): void

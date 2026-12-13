@@ -4,6 +4,23 @@
 
 {$CADDY_EXTRA_CONFIG}
 
+# The healthcheck (swoole-healthcheck) has a site of its own, bound to loopback: it
+# works whatever SERVER_NAME is (a hostname or HTTPS site would not answer a probe
+# to 127.0.0.1), and nothing outside the container can reach it. The worker answers
+# it without a kernel.
+http://:{$SWOOLE_HEALTHCHECK_PORT:2020} {
+	bind 127.0.0.1
+
+	handle /.swoole/health {
+		reverse_proxy unix/{$SWOOLE_SOCKET:/tmp/swoole.sock} {
+			header_up X-Swoole-Health 1
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
 {$SERVER_NAME:localhost} {
 	log {
 		{$CADDY_SERVER_LOG_OPTIONS}
@@ -15,7 +32,7 @@
 	{$CADDY_SERVER_EXTRA_DIRECTIVES}
 
 	header ?Permissions-Policy "browsing-topics=()"
-	# reverse_proxy adds Via; PHP responses should look like they did under php_server.
+	# reverse_proxy adds Via, which a response served from PHP should not carry.
 	header -Via
 
 	@phpRoute {
@@ -34,6 +51,8 @@
 		header_up X-Swoole-Remote-Port {http.request.remote.port}
 		header_up X-Swoole-Server-Port {http.request.port}
 		header_up X-Swoole-Scheme {http.request.scheme}
+		# Only the healthcheck site may ask the worker for its status.
+		header_up -X-Swoole-Health
 		# Answer like Caddy's own file server does.
 		header_down Server Caddy
 		# Pass streamed responses on as PHP flushes them.

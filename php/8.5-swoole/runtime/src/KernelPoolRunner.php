@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace SwooleRuntime;
 
+use Swoole\Coroutine;
 use Swoole\Http\Request as SwooleRequest;
 use Swoole\Http\Response as SwooleResponse;
 use Swoole\Http\Server;
 use Swoole\Process;
+use Swoole\Timer;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\HttpKernelInterface;
@@ -36,6 +38,11 @@ final class KernelPoolRunner implements RunnerInterface
      */
     private const HOOK_FLAGS = \SWOOLE_HOOK_ALL & ~(\SWOOLE_HOOK_FILE | \SWOOLE_HOOK_STDIO | \SWOOLE_HOOK_NET_FUNCTION);
 
+    /** Set by Caddy only for the healthcheck's own request (see the Caddyfile). */
+    private const HEALTH_HEADER = 'x-swoole-health';
+
+    private int $workerId = -1;
+
     private ?KernelPool $pool = null;
     private ?HttpBridge $bridge = null;
 
@@ -55,6 +62,12 @@ final class KernelPoolRunner implements RunnerInterface
         $postMaxSize = (int) ini_parse_quantity((string) \ini_get('post_max_size') ?: '8M');
         $server->set([
             'worker_num' => $this->config->workers,
+            // Caddy keeps a pool of upstream connections, each pinned to a worker by
+            // its connection number. That split concurrent requests evenly in tests
+            // with bursts and with mixed long and short requests; round robin piles
+            // long requests onto one worker, and the load-based modes (8 to 10) see
+            // stale counts during a burst.
+            'dispatch_mode' => \SWOOLE_DISPATCH_FDMOD,
             'enable_coroutine' => $this->config->coroutines,
             'hook_flags' => $this->config->coroutines ? self::HOOK_FLAGS : 0,
             'max_request' => $this->config->maxRequests,
@@ -81,6 +94,7 @@ final class KernelPoolRunner implements RunnerInterface
             if ($server->taskworker) {
                 return;
             }
+            $this->workerId = $workerId;
             $this->bridge = new HttpBridge($this->config->entrypoint);
             try {
                 $this->pool = new KernelPool($this->application, $this->config->kernels, $this->config->coroutines);
@@ -102,6 +116,12 @@ final class KernelPoolRunner implements RunnerInterface
 
     private function handle(SwooleRequest $swooleRequest, SwooleResponse $swooleResponse): void
     {
+        if ('1' === ($swooleRequest->header[self::HEALTH_HEADER] ?? null)) {
+            $this->answerHealthcheck($swooleResponse);
+
+            return;
+        }
+
         if (null === $this->pool || null === $this->bridge) {
             $swooleResponse->status(503);
             $swooleResponse->end('Service Unavailable');
@@ -110,6 +130,8 @@ final class KernelPoolRunner implements RunnerInterface
         }
 
         $kernel = $this->pool->acquire();
+        $cancelled = false;
+        $timer = $this->startTimeout($swooleRequest, $cancelled);
         $request = $response = null;
         try {
             $this->connectDebugger($swooleRequest);
@@ -131,8 +153,15 @@ final class KernelPoolRunner implements RunnerInterface
             } catch (\Throwable $exception) {
                 error_log(\sprintf('Uncaught exception while terminating a request: %s', $exception));
             } finally {
+                if (null !== $timer) {
+                    Timer::clear($timer);
+                }
                 $request = $response = null;
-                $this->pool->release($kernel);
+                if ($cancelled) {
+                    $this->pool->replace($kernel);
+                } else {
+                    $this->pool->release($kernel);
+                }
             }
         }
 
@@ -140,6 +169,64 @@ final class KernelPoolRunner implements RunnerInterface
         if (($gc = gc_status())['roots'] >= $gc['threshold'] / 2) {
             gc_collect_cycles();
         }
+    }
+
+    /**
+     * Bounds the request as max_execution_time does under other SAPIs, as far as
+     * coroutines allow: when the time is up and the request waits on I/O (database,
+     * Redis, HTTP, sleep), that wait throws, so the application answers with an
+     * error and the worker's other requests carry on. Its kernel is replaced
+     * afterwards, as its connections may be left mid-query. A request that keeps
+     * the CPU busy holds the whole worker and cannot be interrupted.
+     */
+    private function startTimeout(SwooleRequest $swooleRequest, bool &$cancelled): ?int
+    {
+        $cid = Coroutine::getCid();
+        if (!$this->config->coroutines || $cid < 0 || $this->config->requestTimeout <= 0) {
+            return null;
+        }
+
+        $timeout = $this->config->requestTimeout;
+        $timer = Timer::after((int) ceil($timeout * 1000), static function () use ($cid, $timeout, $swooleRequest, &$cancelled): void {
+            // With an exception, cancel() always succeeds: the request throws
+            // CanceledException as soon as it resumes, at once from an I/O wait.
+            Coroutine::cancel($cid, true);
+            $cancelled = true;
+            error_log(\sprintf(
+                '%s %s exceeded SWOOLE_REQUEST_TIMEOUT (%s s) and was cancelled.',
+                $swooleRequest->server['request_method'] ?? 'GET',
+                $swooleRequest->server['request_uri'] ?? '/',
+                $timeout,
+            ));
+        });
+
+        return \is_int($timer) ? $timer : null;
+    }
+
+    /**
+     * Answers the healthcheck without a kernel: it proves that Caddy reaches a booted
+     * worker without rendering the application or waiting for a free kernel.
+     */
+    private function answerHealthcheck(SwooleResponse $swooleResponse): void
+    {
+        $booted = null !== $this->pool;
+        $swooleResponse->status($booted ? 200 : 503);
+        $swooleResponse->header('Content-Type', 'application/json');
+        $swooleResponse->header('Cache-Control', 'no-store');
+        $swooleResponse->end((string) json_encode([
+            'status' => $booted ? 'ok' : 'starting',
+            'worker' => $this->workerId,
+            'pid' => getmypid(),
+            // No kernels are booted yet while the worker starts.
+            'kernels' => ['size' => $this->pool?->size() ?? 0, 'idle' => $this->pool?->idle() ?? 0],
+            'memory' => [
+                'usage' => memory_get_usage(true),
+                'peak' => memory_get_peak_usage(true),
+                'limit' => ini_parse_quantity((string) \ini_get('memory_limit')),
+            ],
+            'request_timeout' => $this->config->requestTimeout,
+            'max_execution_time' => (int) \ini_get('max_execution_time'),
+        ]));
     }
 
     /**

@@ -15,7 +15,7 @@ trap 'exit 1' HUP INT TERM
 export SERVER_NAME=http://127.0.0.1:8080
 export CADDY_GLOBAL_OPTIONS=''
 export SWOOLE_MAX_REQUESTS=0
-export SWOOLE_HEALTHCHECK_URL="$SERVER_NAME/"
+HEALTHCHECK_URL=http://127.0.0.1:2020/.swoole/health
 
 start_server() {
     # Append: PHP reopens /proc/self/fd/2 for error_log, which would otherwise
@@ -237,6 +237,40 @@ foreach ($requests as $i => $a) {
     }
 }' "$test_dir"
 
+echo "✓ Healthcheck answers without a kernel..."
+# All four kernels busy, more requests queued: the probe still answers at once.
+clients=
+for i in 1 2 3 4 5 6; do
+    curl -fsS --max-time 10 -o /dev/null "$SERVER_NAME/sleep?ms=2000" &
+    clients="$clients $!"
+done
+sleep 0.3
+started=$(now_ms)
+swoole-healthcheck
+elapsed=$(($(now_ms) - started))
+echo "  - healthcheck with every kernel busy took ${elapsed} ms"
+test "$elapsed" -lt 1000
+request "$HEALTHCHECK_URL"
+assert_header '^Content-Type: application/json'
+# shellcheck disable=SC2016
+php -r '
+$health = json_decode(file_get_contents($argv[1]), true);
+exit($health["status"] === "ok" && $health["kernels"] === ["size" => 4, "idle" => 0]
+    && $health["max_execution_time"] === 0 && $health["request_timeout"] == 30 ? 0 : 1);' "$test_dir/body"
+for client in $clients; do
+    wait "$client"
+done
+# Only the loopback-bound healthcheck site gets the probe. On the site, even from
+# loopback and with the private header, the path reaches the application, which
+# never sees that header.
+address=$(hostname -i | cut -d' ' -f1)
+if curl -fsS --max-time 2 -o /dev/null "http://$address:2020/.swoole/health"; then exit 1; fi
+request -H 'X-Swoole-Health: 1' "$SERVER_NAME/.swoole/health"
+test "$(cat "$test_dir/body")" = 'PHP fallback'
+request -H 'X-Swoole-Health: 1' "$SERVER_NAME/clean"
+test "$(cat "$test_dir/body")" = 'PHP fallback'
+assert_header '^X-Swoole-Leak: none'
+
 # Content-Type follows PHP's SAPI defaults (default_mimetype, default_charset for text/*).
 request "$SERVER_NAME/content-type"
 test "$(header content-type)" = "text/html; charset=UTF-8"
@@ -279,6 +313,47 @@ echo "✓ Without coroutines..."
 SWOOLE_COROUTINES=0 start_server
 request "$SERVER_NAME/sleep?ms=10"
 grep -q '"coroutine":-1' "$test_dir/body"
+stop_server
+
+echo "✓ Requests over SWOOLE_REQUEST_TIMEOUT are cancelled at their wait..."
+SWOOLE_REQUEST_TIMEOUT=1 start_server
+curl -fsS --max-time 10 -o "$test_dir/neighbour.json" "$SERVER_NAME/sleep?ms=700" &
+neighbour=$!
+started=$(now_ms)
+test "$(status "$SERVER_NAME/sleep?ms=5000")" = 500
+elapsed=$(($(now_ms) - started))
+echo "  - a 5 s request ended after ${elapsed} ms"
+test "$elapsed" -lt 2500
+# Another request on the same worker carries on.
+wait "$neighbour"
+grep -q '"pid"' "$test_dir/neighbour.json"
+test "$(grep -c 'GET /sleep exceeded SWOOLE_REQUEST_TIMEOUT (1 s) and was cancelled.' "$test_dir/server.log")" = 1
+# The cancelled request's kernel was replaced and shut down: the pool is whole and serves again.
+if grep 'Could not' "$test_dir/server.log"; then exit 1; fi
+request "$HEALTHCHECK_URL"
+grep -q '"kernels":{"size":4,"idle":4}' "$test_dir/body"
+test "$(status "$SERVER_NAME/sleep?ms=10")" = 200
+stop_server
+
+echo "✓ Two workers share concurrent requests..."
+SWOOLE_WORKERS=2 start_server
+php /tests/swoole-dispatch.php "$SERVER_NAME" bursts 5
+php /tests/swoole-dispatch.php "$SERVER_NAME" mixed 2
+stop_server
+
+echo "✓ Healthcheck with a hostname site..."
+# The probe has its own loopback site, so it does not depend on SERVER_NAME.
+SERVER_NAME=localhost start-swoole >> "$test_dir/server.log" 2>&1 &
+server_pid=$!
+attempt=0
+until swoole-healthcheck 2>/dev/null; do
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 100 ] || ! kill -0 "$server_pid" 2>/dev/null; then
+        cat "$test_dir/server.log"
+        exit 1
+    fi
+    sleep 0.1
+done
 stop_server
 
 for mode in poll inotify; do

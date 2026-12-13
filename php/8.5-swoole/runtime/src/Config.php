@@ -19,6 +19,7 @@ final readonly class Config
         public int $maxRequests,
         public int $maxWaitTime,
         public int $maxRequestBody,
+        public float $requestTimeout,
         public string $socket,
         public string $entrypoint,
         public array $watch,
@@ -43,6 +44,8 @@ final readonly class Config
             maxRequests: self::integer('SWOOLE_MAX_REQUESTS', 1000, 0),
             maxWaitTime: self::integer('SWOOLE_MAX_WAIT_TIME', 10, 1),
             maxRequestBody: self::integer('SWOOLE_MAX_REQUEST_BODY', 128 * 1024 * 1024, 1),
+            // The CLI SAPI ignores max_execution_time; this takes its place. PHP's default.
+            requestTimeout: self::number('SWOOLE_REQUEST_TIMEOUT', 30),
             socket: self::string('SWOOLE_SOCKET', '/tmp/swoole.sock'),
             entrypoint: self::string('SWOOLE_ENTRYPOINT', '/app/public/index.php'),
             watch: array_values(array_filter(preg_split('/\s+/', self::string('SWOOLE_WATCH', '')) ?: [])),
@@ -63,6 +66,16 @@ final readonly class Config
         $value = filter_var(self::string($name, (string) $default), \FILTER_VALIDATE_INT, ['options' => ['min_range' => $min]]);
         if (false === $value) {
             throw new \InvalidArgumentException(\sprintf('%s must be an integer of at least %d.', $name, $min));
+        }
+
+        return $value;
+    }
+
+    private static function number(string $name, float $default): float
+    {
+        $value = filter_var(self::string($name, (string) $default), \FILTER_VALIDATE_FLOAT, ['options' => ['min_range' => 0]]);
+        if (false === $value) {
+            throw new \InvalidArgumentException(\sprintf('%s must be a number of at least 0.', $name));
         }
 
         return $value;

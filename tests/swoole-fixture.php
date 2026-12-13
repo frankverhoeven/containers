@@ -130,7 +130,7 @@ final class FixtureKernel extends Kernel
             'X-Port' => (string) $request->getPort(),
             'X-Request-Method' => $request->getMethod(),
             'X-Request-Body' => $request->getContent(),
-            'X-Swoole-Leak' => (string) $request->headers->get('X-Swoole-Scheme', 'none'),
+            'X-Swoole-Leak' => implode(',', preg_grep('/^x-swoole-/', array_keys($request->headers->all()))) ?: 'none',
             'X-Runtime-Mode' => var_export($this->container->getParameter('kernel.runtime_mode.web'), true).'/'.var_export($this->container->getParameter('kernel.runtime_mode.worker'), true),
         ]);
         $response->headers->setCookie(Cookie::create('first', '1'));
