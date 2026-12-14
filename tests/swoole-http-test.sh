@@ -179,6 +179,13 @@ grep -q 'Fixture failure' "$test_dir/server.log"
 request "$SERVER_NAME/clean"
 assert_header "^X-Worker-Pid: $worker_pid"
 # Sessions persist for the same cookie and stay isolated for another client.
+# Collections run between requests, but not after every request: each pooled
+# kernel leaves its live objects in the root buffer, 6,000 of them here.
+request "$SERVER_NAME/gc-roots"
+gc_runs=$(header x-gc-runs)
+for _ in 1 2 3 4 5 6 7 8 9 10; do request "$SERVER_NAME/gc-roots"; done
+test "$(($(header x-gc-runs) - gc_runs))" -le 2
+
 request -c "$test_dir/cookies" "$SERVER_NAME/session"
 test "$(cat "$test_dir/body")" = 1
 request -b "$test_dir/cookies" "$SERVER_NAME/session"

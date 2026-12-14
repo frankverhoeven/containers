@@ -41,6 +41,12 @@ final class KernelPoolRunner implements RunnerInterface
     /** Set by Caddy only for the healthcheck's own request (see the Caddyfile). */
     private const HEALTH_HEADER = 'x-swoole-health';
 
+    /**
+     * Possible roots one request may add before PHP collects in the middle of it.
+     * Prolex requests add a few hundred; PHP's threshold starts at 10,001.
+     */
+    private const GC_REQUEST_ROOTS = 2000;
+
     private int $workerId = -1;
 
     private ?KernelPool $pool = null;
@@ -165,8 +171,12 @@ final class KernelPoolRunner implements RunnerInterface
             }
         }
 
-        // Like Symfony's worker runners: collect cycles between requests, not during one.
-        if (($gc = gc_status())['roots'] >= $gc['threshold'] / 2) {
+        // Collect cycles between requests, not during one, like Symfony's worker
+        // runners. They collect at half the threshold, which assumes the root buffer
+        // empties after each request. Here every pooled kernel leaves its live services
+        // in it, so with several kernels that point came after a few requests and each
+        // collection walked all of them. Leave room for one request instead.
+        if (($gc = gc_status())['roots'] >= $gc['threshold'] - self::GC_REQUEST_ROOTS) {
             gc_collect_cycles();
         }
     }

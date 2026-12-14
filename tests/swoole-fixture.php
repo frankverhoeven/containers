@@ -24,6 +24,8 @@ final class FixtureKernel extends Kernel
 {
     public static int $requests = 0;
     public static int $terminated = 0;
+    /** @var list<\stdClass>|null */
+    private static ?array $liveObjects = null;
 
     public function registerBundles(): iterable
     {
@@ -114,6 +116,16 @@ final class FixtureKernel extends Kernel
                 throw new \RuntimeException('Fixture failure');
             case '/session':
                 return $this->session($request, $type);
+            case '/gc-roots':
+                // Like a pooled kernel's services, these objects live on and are touched
+                // by every request, which puts each of them in the garbage collector's
+                // root buffer until the next collection.
+                self::$liveObjects ??= array_map(static fn (int $i): \stdClass => new \stdClass(), range(1, 6000));
+                foreach (self::$liveObjects as $object) {
+                    $touched = $object;
+                }
+
+                return new Response('', 200, ['X-Gc-Runs' => (string) gc_status()['runs']]);
         }
 
         $response = new Response('PHP fallback', 200, [
