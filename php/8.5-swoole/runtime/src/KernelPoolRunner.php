@@ -43,7 +43,7 @@ final class KernelPoolRunner implements RunnerInterface
 
     /**
      * Possible roots one request may add before PHP collects in the middle of it.
-     * Prolex requests add a few hundred; PHP's threshold starts at 10,001.
+     * A typical Symfony request adds a few hundred; PHP's threshold starts at 10,001.
      */
     private const GC_REQUEST_ROOTS = 2000;
 
