@@ -8,9 +8,21 @@ ARG XCADDY_VERSION=v0.4.7
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libbrotli-dev \
     && rm -rf /var/lib/apt/lists/*
+# Caddy's own source, verified against Go's checksum database, patched so that
+# static files are still sent with sendfile under the write idle timeout (see
+# the patch). Caddy's tests for that code run here, so an upgrade that conflicts
+# with the patch fails the build.
+COPY --link php/8.5-swoole/caddy/*.patch /usr/local/src/caddy-patches/
+RUN go mod download github.com/caddyserver/caddy/v2@${CADDY_VERSION} \
+    && cp -R "$(go env GOMODCACHE)/github.com/caddyserver/caddy/v2@${CADDY_VERSION}" /usr/src/caddy \
+    && chmod -R u+w /usr/src/caddy \
+    && cd /usr/src/caddy \
+    && git apply /usr/local/src/caddy-patches/*.patch \
+    && go test -count=1 -run 'TestIdleTimeoutWriter' ./modules/caddyhttp/
 RUN go install github.com/caddyserver/xcaddy/cmd/xcaddy@${XCADDY_VERSION} \
     && CGO_ENABLED=1 xcaddy build ${CADDY_VERSION} \
         --output /usr/local/bin/caddy \
+        --with github.com/caddyserver/caddy/v2=/usr/src/caddy \
         --with github.com/dunglas/mercure/caddy@${MERCURE_VERSION} \
         --with github.com/dunglas/caddy-cbrotli@${CBROTLI_VERSION}
 

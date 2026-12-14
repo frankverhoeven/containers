@@ -1,0 +1,128 @@
+Keeps sendfile working for files served under Caddy's write idle timeout.
+
+Since v2.11.5, Caddy wraps every response in IdleTimeoutWriter (write_idle,
+on by default), whose ReadFrom wraps the source in an io.LimitedReader for
+each 64 KiB chunk. http.ServeContent already passes an io.LimitedReader, and
+package net only unwraps one before it checks for a file, so every static
+file was read into user space and written again instead of being sent with
+sendfile: about four times the CPU per request. This limits the reader
+inside the one ServeContent passes instead, keeping the chunks and deadlines.
+Drop it once Caddy fixes IdleTimeoutWriter.ReadFrom upstream.
+
+--- a/modules/caddyhttp/idletimeout.go
++++ b/modules/caddyhttp/idletimeout.go
+@@ -566,11 +566,29 @@
+ }
+ 
+ func (w *IdleTimeoutWriter) ReadFrom(r io.Reader) (int64, error) {
+-	maxChunk := w.maxChunk()
++	// The sendfile path in package net unwraps a single *io.LimitedReader,
++	// and http.ServeContent already passes one. Limit the reader inside it
++	// rather than wrapping it a second time, or files are copied through
++	// user space instead of being sent with sendfile.
++	outer, _ := r.(*io.LimitedReader)
++	if outer != nil {
++		r = outer.R
++	}
+ 	var total int64
+ 	for {
++		chunk := int64(w.maxChunk())
++		if outer != nil && outer.N < chunk {
++			chunk = outer.N
++		}
++		if chunk <= 0 {
++			w.clearDeadline()
++			return total, nil
++		}
+ 		w.resetDeadline()
+-		n, err := w.ResponseWriterWrapper.ReadFrom(io.LimitReader(r, int64(maxChunk)))
++		n, err := w.ResponseWriterWrapper.ReadFrom(io.LimitReader(r, chunk))
++		if outer != nil {
++			outer.N -= n
++		}
+ 		total += n
+ 		w.Deadline.transferred += n
+ 		if n > 0 {
+@@ -582,7 +600,7 @@
+ 			w.clearDeadline()
+ 			return total, err
+ 		}
+-		if n < int64(maxChunk) {
++		if n < chunk {
+ 			w.clearDeadline()
+ 			return total, nil
+ 		}
+--- /dev/null
++++ b/modules/caddyhttp/idletimeout_sendfile_test.go
+@@ -0,0 +1,71 @@
++package caddyhttp
++
++import (
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"go.uber.org/zap"
++)
++
++// readerFromRecorder records the readers that ReadFrom gets, as the
++// connection does that decides whether to use sendfile.
++type readerFromRecorder struct {
++	*httptest.ResponseRecorder
++	readers []io.Reader
++}
++
++func (r *readerFromRecorder) ReadFrom(src io.Reader) (int64, error) {
++	r.readers = append(r.readers, src)
++	return io.Copy(r.ResponseRecorder, src)
++}
++
++func newSendfileTestWriter(rec *readerFromRecorder) *IdleTimeoutWriter {
++	return &IdleTimeoutWriter{
++		ResponseWriterWrapper: &ResponseWriterWrapper{ResponseWriter: rec},
++		Ctrl:                  http.NewResponseController(rec),
++		Deadline:              IdleDeadline{Start: time.Now(), Timeout: time.Minute},
++		MaxChunk:              64,
++		Logger:                zap.NewNop(),
++	}
++}
++
++func TestIdleTimeoutWriterReadFromKeepsOneLimitedReader(t *testing.T) {
++	file := strings.NewReader(strings.Repeat("x", 150))
++	src := &io.LimitedReader{R: file, N: 100}
++	rec := &readerFromRecorder{ResponseRecorder: httptest.NewRecorder()}
++
++	n, err := newSendfileTestWriter(rec).ReadFrom(src)
++
++	if err != nil || n != 100 || rec.Body.Len() != 100 {
++		t.Fatalf("got n=%d err=%v body=%d bytes, want 100 bytes", n, err, rec.Body.Len())
++	}
++	if src.N != 0 || file.Len() != 50 {
++		t.Fatalf("source left with N=%d and %d unread bytes, want 0 and 50", src.N, file.Len())
++	}
++	if len(rec.readers) != 2 {
++		t.Fatalf("got %d chunks, want 2", len(rec.readers))
++	}
++	for i, want := range []int64{64, 36} {
++		lr, ok := rec.readers[i].(*io.LimitedReader)
++		if !ok || lr.R != io.Reader(file) {
++			t.Fatalf("chunk %d is %T, want an *io.LimitedReader around the file itself", i, rec.readers[i])
++		}
++		if lr.N != 0 {
++			t.Fatalf("chunk %d has %d bytes left, want %d sent", i, lr.N, want)
++		}
++	}
++}
++
++func TestIdleTimeoutWriterReadFromChunksUnlimitedReader(t *testing.T) {
++	rec := &readerFromRecorder{ResponseRecorder: httptest.NewRecorder()}
++
++	n, err := newSendfileTestWriter(rec).ReadFrom(strings.NewReader(strings.Repeat("x", 130)))
++
++	if err != nil || n != 130 || rec.Body.Len() != 130 || len(rec.readers) != 3 {
++		t.Fatalf("got n=%d err=%v body=%d bytes in %d chunks, want 130 bytes in 3", n, err, rec.Body.Len(), len(rec.readers))
++	}
++}

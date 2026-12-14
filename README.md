@@ -174,6 +174,13 @@ precompressed Brotli/Zstandard/gzip sidecars and on-the-fly Zstandard/Brotli/gzi
 compression, with the same Caddyfile hooks as the FrankenPHP image. PHP requests go
 to a Swoole HTTP server on a Unix socket (`/tmp/swoole.sock`).
 
+Caddy is built from its own source with one patch
+(`php/8.5-swoole/caddy/idletimeout-sendfile.patch`). Since Caddy 2.11.5 the write
+idle timeout, which is on by default, kept static files from being sent with
+`sendfile`, so each one was copied through Caddy and cost about four times the CPU.
+The build runs Caddy's tests for that code, so an upgrade that conflicts with the
+patch fails the build. Drop the patch once Caddy fixes this upstream.
+
 Two variants are published, as for FrankenPHP:
 
 | Image | Use |
